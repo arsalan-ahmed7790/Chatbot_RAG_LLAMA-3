@@ -1,0 +1,5 @@
+# Needed on your own computer: run the server and build the index
+-r requirements.txt
+langchain-text-splitters==1.2.0
+pypdf==7.4.2
+uvicorn==0.58.0

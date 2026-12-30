@@ -1,8 +1,41 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-@tailwind variants;
 
-* {
-    outline: none !important;
+@layer base {
+    body {
+        @apply bg-white text-ink;
+    }
+
+    :focus-visible {
+        @apply outline outline-2 outline-offset-2 outline-copper-dark;
+    }
+}
+
+/* Formatting for the Markdown that the chatbot writes */
+@layer components {
+    .answer {
+        @apply space-y-3 break-words leading-relaxed;
+    }
+    .answer ul {
+        @apply list-disc space-y-1 ps-5;
+    }
+    .answer ol {
+        @apply list-decimal space-y-1 ps-5;
+    }
+    .answer h1,
+    .answer h2,
+    .answer h3 {
+        @apply font-bold;
+    }
+    .answer a {
+        @apply text-copper-dark underline;
+    }
+    .answer table {
+        @apply w-full text-sm tabular-nums;
+    }
+    .answer th,
+    .answer td {
+        @apply whitespace-nowrap border-b border-steel py-2 pe-4 text-start;
+    }
 }

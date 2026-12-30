@@ -1,12 +1,8 @@
-google-generativeai
-python-dotenv
-langchain
-pypdf
-faiss-cpu
-langchain_google_genai
-langchain-community
-fastapi
-pydantic
-uvicorn
-requests
-langchain_groq
+# Needed by the live server
+faiss-cpu==1.16.1
+fastapi==0.170.2
+google-genai==3.12.0
+httpx2==2.18.4
+numpy==2.6.0
+pydantic==2.14.4
+python-dotenv==1.2.5

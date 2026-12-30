@@ -6,40 +6,54 @@ The university admission chatbot is a useful tool designed to provide assistance
 
 Before you can start using the ChatBot, make sure you have the following prerequisites installed on your system:
 
-- Python 3.9 or higher
-- Required Python packages (all packages are in requirement.txt)
-  - langchain
-  - faiss
-  - PyPDF
-  - google-generativeai
+- Python 3.12 or higher
+- A Google Gemini API key from https://aistudio.google.com/apikey
+
+Gemini is used for both the embeddings and the answers. FAISS stores the search index.
 
 ## Installation
 
-2. Create a Python virtual environment:
+Run these in the `backend` folder:
 
-   use: venv\Scripts\activate.bat
-
-3. Install the required Python packages:
+1. Create a virtual environment and install the packages:
 
    ```bash
-   pip install -r requirements.txt
+   python -m venv venv
+   venv\Scripts\python -m pip install -r requirements-dev.txt
    ```
 
-4. Create .env file for creating environment variables.
-5. Add your Google API key variable in the file. You can get your API key from here https://makersuite.google.com/app/apikey
+2. Copy `.env.example` to `.env` and set `GOOGLE_API_KEY`. Never commit `.env`.
+
+3. Build the search index. Run this again whenever the files in `data/` change.
+   PDFs (also scanned ones) and images (PNG, JPG, WEBP) are supported, and the file name is shown to users as the source:
+
    ```bash
-   GOOGLE_API_KEY="Insert your google API key here"
-   gROQ_API_KEY="insert your llama 3 API key here"
+   venv\Scripts\python create_embeddings.py
    ```
 
 ## Run API on local server
 
-1. Open cmd in the root folder and write this command to run the live server.
-   ```bash
-   uvicorn main:app --reload
-   ```
+```bash
+venv\Scripts\python -m uvicorn main:app --reload
+```
 
 ## API endpoints
 
 - /docs -> You will see the automatic interactive API documentation
 - /llm_on_cpu -> POST Method
+
+## Check the answers
+
+`venv\Scripts\python evaluate.py` asks 32 questions with known answers. Update them when the prospectus changes.
+
+## Put it live on Vercel
+
+Import this repository twice, as two projects:
+
+| Project | Root Directory | Environment variables |
+| --- | --- | --- |
+| Backend | `backend` | `GOOGLE_API_KEY`, `ALLOWED_ORIGINS` (the website's address) |
+| Website | `frontend` | `VITE_API_URL` (the backend's address) |
+
+Redeploy a project after changing its variables. In the backend project's Firewall, add a rate limit rule for
+the path `/llm_on_cpu`, for example 15 requests per 60 seconds per IP.

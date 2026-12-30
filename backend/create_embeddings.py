@@ -1,62 +1,239 @@
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
-from langchain_community.vectorstores.faiss import FAISS
-from langchain_community.document_loaders import DirectoryLoader, PyPDFLoader
-import google.generativeai as genai
-import os
-from dotenv import load_dotenv
+"""Read every PDF and image in data/ and build the FAISS search index.
 
-# Setting path for input data files
-DATA_PATH = 'data/'
+Gemini reads each page, so scanned pages, photos, tables and two-column layouts
+all work. Finished pages are cached, so an interrupted run continues where it stopped.
+"""
+import hashlib
+import io
+import json
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-# Path for vectorstore to store text embeddings made from the data
-DB_FAISS_PATH = 'vectorstore/db_faiss'
+import httpx2
+from google.genai import errors, types
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pypdf import PdfReader, PdfWriter
 
-# Google Gemini API key setup
-load_dotenv()
-os.getenv("GOOGLE_API_KEY")
-genai.configure(api_key=os.getenv("GOOGLE_API_KEY"))
+from rag import DATA_DIR, INDEX_DIR, SetupError, embed_chunks, get_client, save_index
 
-# Create vector database
-def create_vector_db():
-    # Load the PDF documents
-    loader = DirectoryLoader(DATA_PATH, glob='*.pdf', loader_cls=PyPDFLoader)
-    documents = loader.load()
-    
-    print(f"Loaded {len(documents)} documents")
-    
-    # Split the text into chunks
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
-    texts = text_splitter.split_documents(documents)
-    
-    print(f"Split into {len(texts)} chunks")
-    
-    # Using Google Generative AI embeddings
-    embeddings = GoogleGenerativeAIEmbeddings(model="models/embedding-001")
-    
-    # Batch processing to avoid API limit issues
-    all_embeddings = []
-    batch_size = 100
-    for i in range(0, len(texts), batch_size):
-        batch_texts = texts[i:i + batch_size]
-        print(f"Processing batch {i // batch_size + 1}/{(len(texts) // batch_size) + 1}")
+READ_MODEL = "gemini-3.5-flash-lite"
+READ_WORKERS = 4
+PAGES_FILE = INDEX_DIR / "pages.json"
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+
+READ_PROMPT = """Transcribe all text on this page exactly, as Markdown, in natural reading order \
+(finish one column before starting the next). Write tables as Markdown tables. \
+Do not summarize, translate, explain or add anything. If the page has no text, reply with EMPTY."""
+
+
+def load_pages() -> list[dict]:
+    """One entry per PDF page or image. "fallback" is the text stored inside the PDF, if any."""
+    pages = []
+    for path in sorted(DATA_DIR.iterdir()):
+        suffix = path.suffix.lower()
+        if suffix != ".pdf" and suffix not in IMAGE_TYPES:
+            continue
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        if suffix == ".pdf":
+            for number, page in enumerate(PdfReader(path).pages, start=1):
+                writer, buffer = PdfWriter(), io.BytesIO()
+                writer.add_page(page)
+                writer.write(buffer)
+                pages.append({
+                    "key": f"{digest}-{number}", "source": path.stem, "page": number,
+                    "data": buffer.getvalue(), "mime": "application/pdf",
+                    "fallback": page.extract_text() or "",
+                })
+        else:
+            pages.append({
+                "key": digest, "source": path.stem, "page": None,
+                "data": raw, "mime": IMAGE_TYPES[suffix], "fallback": "",
+            })
+    return pages
+
+
+def read_page(page: dict) -> str | None:
+    """Return the page as Markdown, or None if Gemini could not read it."""
+    for attempt in range(1, 6):
         try:
-            batch_embeddings = embeddings.embed_documents([text.page_content for text in batch_texts])
-            all_embeddings.extend(batch_embeddings)
-        except Exception as e:
-            print(f"Error processing batch {i // batch_size + 1}: {e}")
-    
-    if len(all_embeddings) != len(texts):
-        print(f"Mismatch in number of embeddings ({len(all_embeddings)}) and text chunks ({len(texts)})")
-    
-    # Converting all the chunks into text embeddings (Converting text into vectors)
-    # After text is converted into vectors, it can be used for many tasks like classifications etc.
-    text_embeddings = list(zip([text.page_content for text in texts], all_embeddings))
-    db = FAISS.from_embeddings(text_embeddings, embeddings)
-    
-    # Saving the embeddings in the vector store
-    db.save_local(DB_FAISS_PATH)
-    print("Successfully made and saved text embeddings!")
+            response = get_client().models.generate_content(
+                model=READ_MODEL,
+                contents=[types.Part.from_bytes(data=page["data"], mime_type=page["mime"]), READ_PROMPT],
+                config=types.GenerateContentConfig(
+                    temperature=0, http_options=types.HttpOptions(timeout=90_000)
+                ),
+            )
+        except (errors.APIError, httpx2.TimeoutException) as e:
+            code = getattr(e, "code", 504)
+            if code not in (429, 500, 503, 504):
+                raise
+            if code == 429 and attempt == 5:
+                raise  # out of quota: stop, the cache keeps finished pages
+            time.sleep(30 if code == 429 else 3 * attempt)
+            continue
+        finished = response.candidates and response.candidates[0].finish_reason == types.FinishReason.STOP
+        if finished and response.text:
+            text = response.text.strip()
+            return "" if text == "EMPTY" else text
+        if attempt >= 2:
+            return None
+    return None
+
+
+def read_all(pages: list[dict]) -> dict[str, str]:
+    cache = json.loads(PAGES_FILE.read_text(encoding="utf-8")) if PAGES_FILE.exists() else {}
+    todo = [p for p in pages if p["key"] not in cache]
+    print(f"{len(pages)} pages, {len(todo)} new to read", flush=True)
+    INDEX_DIR.mkdir(parents=True, exist_ok=True)
+    lock = threading.Lock()
+    failed = []
+
+    def work(page):
+        text = read_page(page)
+        with lock:
+            if text is None:
+                failed.append(page)
+                return
+            cache[page["key"]] = text
+            # Write to a second file first, so stopping the script cannot corrupt the cache
+            partial = PAGES_FILE.with_suffix(".tmp")
+            partial.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+            partial.replace(PAGES_FILE)
+            print(f"  Read {page['source']} page {page['page'] or '-'}", flush=True)
+
+    with ThreadPoolExecutor(READ_WORKERS) as pool:
+        futures = [pool.submit(work, p) for p in todo]
+        try:
+            for future in futures:
+                future.result()
+        except Exception:
+            pool.shutdown(cancel_futures=True)
+            raise
+
+    for page in failed:
+        note = "using the PDF's own text" if page["fallback"].strip() else "SKIPPED, no text available"
+        print(f"  WARNING: could not read {page['source']} page {page['page'] or '-'}: {note}", flush=True)
+    return {p["key"]: cache.get(p["key"], p["fallback"]) for p in pages}
+
+
+def has_unclear_table(text: str) -> bool:
+    """True if a table's rows have different cell counts, so values may sit under the wrong column."""
+    for table in re.findall(r"(?:^[ \t]*\|.*\|[ \t]*$\n?)+", text, re.MULTILINE):
+        if len({row.strip().count("|") for row in table.strip().splitlines()}) > 1:
+            return True
+    return False
+
+
+def add_instalments(cell: str) -> str:
+    """"46750 46750" -> "93,500 (instalments: 46,750 + 46,750)". Other cells stay as they are."""
+    if not re.fullmatch(r"[\d,]+ [\d,]+", cell):
+        return cell
+    first, second = (int(part.replace(",", "")) for part in cell.split())
+    return f"{first + second:,} (instalments: {first:,} + {second:,})"
+
+
+def spell_out_wide_tables(text: str) -> str:
+    """Rewrite wide tables as one "column: value" line per row.
+
+    In a table with many columns the chatbot mixes up columns and rows, which gives wrong fees.
+    Each line repeats the table title, so it is still clear when the table is split up.
+    """
+    def rewrite(match: re.Match) -> str:
+        table = match.group(0)
+        rows = [
+            [" ".join(re.sub(r"<br\s*/?>|\\text|[*$^{}]", lambda m: " " if m[0][0] == "<" else "", cell).split())
+             for cell in line.strip().strip("|").split("|")]
+            for line in table.strip().splitlines()
+        ]
+        header, body = rows[0], rows[2:]
+        if len(header) < 8 or any(len(row) != len(header) for row in rows):
+            return table
+        above = [line.strip("#* ") for line in text[:match.start()].splitlines() if line.strip()]
+        title = next((line for line in reversed(above) if len(line) > 25), "")[:150]
+        merged = []
+        for row in body:
+            if merged and not row[0] and "instalment" in " ".join(row).lower():
+                # Second instalment of the program in the row above
+                merged[-1] = [f"{old} {new}".strip() for old, new in zip(merged[-1], row)]
+                continue
+            # A merged cell (program, campus) is only written in its first row
+            for i, cell in enumerate(row):
+                if cell or not merged:
+                    break
+                row[i] = merged[-1][i]
+            merged.append(row)
+        lines = []
+        for row in merged:
+            if "instalment" in " ".join(row).lower():
+                row = ["" if "instalment" in cell.lower() else add_instalments(cell) for cell in row]
+            cells = "; ".join(f"{h}: {c}" for h, c in zip(header, row) if c)
+            lines.append(f"- {title} - {cells}")
+        return "\n".join(lines) + "\n"
+
+    return re.sub(r"(?:^[ \t]*\|.*\|[ \t]*$\n?)+", rewrite, text, flags=re.MULTILINE)
+
+
+def table_header(full: str, begin: int) -> str:
+    """If a chunk starts inside a table, return the table's title and the header rows it is missing.
+
+    Without the title, tables with the same columns (open merit and non-subsidized fees) look identical.
+    """
+    if not full[begin:].lstrip().startswith("|"):
+        return ""
+    before = full[:begin].splitlines()
+    rows = []
+    while before and before[-1].strip().startswith("|"):
+        rows.insert(0, before.pop())
+    title = [line for line in before[-8:] if line.strip()][-3:]
+    return "\n".join(line[:200] for line in title) + "\n\n" + "".join(row + "\n" for row in rows[:2])
+
+
+def make_chunks(pages: list[dict], texts: dict[str, str]) -> list[dict]:
+    """Split each file as one text, so a section that continues on the next page stays together."""
+    splitter = RecursiveCharacterTextSplitter(chunk_size=2000, chunk_overlap=300, add_start_index=True)
+    chunks = []
+    for source in dict.fromkeys(p["source"] for p in pages):
+        full, starts = "", []
+        for page in (p for p in pages if p["source"] == source):
+            text = texts[page["key"]]
+            starts.append((len(full), page["page"], has_unclear_table(text)))
+            full += spell_out_wide_tables(text) + "\n\n"
+        for doc in splitter.create_documents([full]):
+            begin = doc.metadata["start_index"]
+            end = begin + len(doc.page_content)
+            first = max(i for i, s in enumerate(starts) if s[0] <= begin)
+            covered = [s for i, s in enumerate(starts) if i >= first and s[0] < end]
+            header = table_header(full, begin)
+            chunks.append({
+                "text": header + doc.page_content, "source": source,
+                # Where each page starts inside this text, so answers can name the exact page
+                "pages": [[max(0, s[0] - begin + len(header)) if i else 0, s[1]] for i, s in enumerate(covered)],
+                "unclear_table": any(s[2] for s in covered),
+            })
+    return chunks
+
+
+def main() -> None:
+    get_client()  # fail early if the API key is missing
+    pages = load_pages()
+    if not pages:
+        raise SetupError(f"No PDFs or images found in {DATA_DIR}")
+    chunks = make_chunks(pages, read_all(pages))
+    if not chunks:
+        raise SetupError(f"No readable text found in {DATA_DIR}")
+    vectors = embed_chunks(chunks)
+    save_index(chunks, vectors)
+    print(f"Saved {len(chunks)} chunks to {INDEX_DIR}")
+
 
 if __name__ == "__main__":
-    create_vector_db()
+    try:
+        main()
+    except SetupError as e:
+        raise SystemExit(f"Error: {e}")
+    except errors.APIError as e:
+        raise SystemExit(f"Gemini error {e.code}: {e.message}\nRun this again later, finished pages are saved.")
