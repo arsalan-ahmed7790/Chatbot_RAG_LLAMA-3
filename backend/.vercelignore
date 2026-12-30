@@ -1,9 +1,12 @@
 # Only used on your own computer. The live server needs main.py, rag.py and vectorstore/gemini
 data
 data_excluded
+data_website
+crawl_website.py
 vectorstore/gemini/pages.json
 create_embeddings.py
 evaluate.py
 requirements-dev.txt
 venv
 .env
+vectorstore/gemini/partial.npz

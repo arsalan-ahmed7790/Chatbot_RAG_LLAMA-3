@@ -161,3 +161,9 @@ cython_debug/
 
 # Old or wrong source files, kept only on this computer
 data_excluded/
+
+# Downloaded again by crawl_website.py
+data_website/
+
+# Unfinished index of an interrupted run
+partial.npz
