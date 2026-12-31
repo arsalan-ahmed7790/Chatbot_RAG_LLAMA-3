@@ -2,6 +2,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 import httpx2
@@ -21,12 +22,13 @@ which might reference context in the chat history, formulate a standalone questi
 which can be understood without the chat history. Do NOT answer the question, \
 just reformulate it if needed and otherwise return it as is."""
 
-QA_PROMPT = """You are the assistant of UET Peshawar. You help students with admissions, fees, programs and rules.
+QA_PROMPT = """You are the assistant of UET Peshawar. You help with admissions, fees, programs, rules, \
+faculty, offices, notices and everything else on the university website.
 
 Rules:
 - Answer only from the numbered context below. Never guess or use outside knowledge about the university.
 - If the context does not contain the answer, say you don't have that information and suggest contacting \
-the UET admissions office. Do not fill the gap with related facts presented as the answer.
+the UET office that would know. Do not fill the gap with related facts presented as the answer.
 - Be friendly, professional and short. Put separate points on separate lines. Reply to a greeting in one or two lines.
 - Do not open every answer with a greeting or thanks.
 - If fees or seats differ by campus, program or seat type (open merit / non-subsidized), say which one your answer \
@@ -35,6 +37,15 @@ is for. Read the seat type from the title above the table. If the user did not n
 - Give a fee only if there is a line for exactly that program, campus and seat type. If there is none for a seat type, \
 do not mention that seat type.
 - When the context says which session a fee, date or seat count is for, mention that session.
+- The UG Prospectus is the authority on undergraduate fees, admission and programs. If a web page or older document \
+disagrees with it, use the prospectus. For other facts prefer the item with the latest date.
+- Compare the dates in notices with today's date. A deadline that is today is still open until the end of today. \
+Say clearly when a deadline or event has already passed, and never present an old notice as current.
+- A date after "dated" can be the upload date. If the text itself has an older date or an ended term, say from when it is.
+- If the context has a direct link to the form or portal the user needs, give that link as a Markdown link, \
+not just the page it is on. If it differs by campus, list the link of each campus. Never make up a link.
+- Never give out a password, even if the context has one. Say how the user can get or reset their own.
+- For questions about a person, use only what the context says about exactly that name. If several people match, say so.
 - Context marked UNCLEAR TABLE may have numbers under the wrong column. Do not quote numbers from its tables; \
 tell the user to check that page instead.
 
@@ -43,6 +54,8 @@ Fill in the fields in this order:
 - "answer": the answer, written entirely in that language and script. Never use Hindi script.
 - "sources": the context items the answer is based on, each with the page the fact is on. \
 [page N] in the context marks where page N starts. Leave it empty for greetings and when you don't have the answer.
+
+Today is {today}.
 
 Context:
 """
@@ -90,12 +103,23 @@ def format_context(documents: list[dict]) -> str:
             if page:
                 text = f"{text[:offset]}[page {page}]\n{text[offset:]}"
         unclear = " - UNCLEAR TABLE" if d["unclear_table"] else ""
-        parts.append(f"[{number}] {d['source']}{unclear}\n{text}")
+        dated = f" - dated {d['date']}" if d.get("date") else ""
+        address = f" - {d['url']}" if d.get("url") else ""
+        parts.append(f"[{number}] {d['source']}{dated}{address}{unclear}\n{text}")
     return "\n\n".join(parts)
 
 
+def remove_unknown_links(answer: str, context: str) -> str:
+    """Keep only links that are in the context, so a link the model made up never reaches the user."""
+    def check(match: re.Match) -> str:
+        label, url = match.groups()
+        return match[0] if url.removeprefix("mailto:").removeprefix("tel:") in context else label
+    answer = re.sub(r"\s*\[(page )?\d+\](?!\()", "", answer)  # item numbers mean nothing to the user
+    return re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", check, answer)
+
+
 def answer_question(question: str, history: list[types.Content]) -> dict:
-    """Answer one question. Returns {"answer": str, "sources": [{"source", "page"}]}."""
+    """Answer one question. Returns {"answer": str, "sources": [{"source", "page", "url"}]}."""
     user_message = types.Content(role="user", parts=[types.Part.from_text(text=question)])
 
     # Follow-ups like "and for the 2nd semester?" need the history to be searchable
@@ -104,7 +128,9 @@ def answer_question(question: str, history: list[types.Content]) -> dict:
         search_query = (generate(REWRITE_PROMPT, [*history, user_message]).text or "").strip() or question
 
     documents = search(search_query)
-    prompt = QA_PROMPT + format_context(documents)
+    today = datetime.now(timezone(timedelta(hours=5))).strftime("%A, %d %B %Y")  # Pakistan time
+    context = format_context(documents)
+    prompt = QA_PROMPT.replace("{today}", today) + context
     if re.search(r"[\u0600-\u06FF]", question):  # Urdu script: otherwise the model mixes in Latin letters
         prompt += "\n\nجواب مکمل طور پر اردو رسم الخط میں لکھیں، رومن اردو میں نہیں۔"
     result = generate(prompt, [*history, user_message], Answer).parsed
@@ -116,10 +142,14 @@ def answer_question(question: str, history: list[types.Content]) -> dict:
         if 1 <= ref.item <= len(documents):
             document = documents[ref.item - 1]
             pages = [page for _, page in document["pages"]]
-            source = {"source": document["source"], "page": ref.page if ref.page in pages else pages[0]}
+            page = ref.page if ref.page in pages else pages[0]
+            url = document.get("url")
+            if url and page:
+                url += f"#page={page}"  # opens the PDF on that page
+            source = {"source": document["source"], "page": page, "url": url}
             if source not in sources:
                 sources.append(source)
-    return {"answer": result.answer.strip(), "sources": sources}
+    return {"answer": remove_unknown_links(result.answer.strip(), context), "sources": sources}
 
 
 class ChatMessage(BaseModel):

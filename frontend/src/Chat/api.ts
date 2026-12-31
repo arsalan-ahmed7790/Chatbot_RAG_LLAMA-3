@@ -5,7 +5,8 @@ const HISTORY_TURNS = 5; // the backend accepts at most 10 messages
 
 export interface Source {
     source: string;
-    page: number | null; // null for images
+    page: number | null; // null for images and web pages
+    url?: string | null;
 }
 
 export interface Turn {

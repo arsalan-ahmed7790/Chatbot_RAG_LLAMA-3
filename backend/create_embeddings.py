@@ -1,4 +1,4 @@
-"""Read every PDF and image in data/ and build the FAISS search index.
+"""Read every PDF and image in data/, plus the website data, and build the FAISS search index.
 
 Gemini reads each page, so scanned pages, photos, tables and two-column layouts
 all work. Finished pages are cached, so an interrupted run continues where it stopped.
@@ -17,16 +17,73 @@ from google.genai import errors, types
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader, PdfWriter
 
-from rag import DATA_DIR, INDEX_DIR, SetupError, embed_chunks, get_client, save_index
+from rag import DATA_DIR, INDEX_DIR, WEBSITE_DIR, WEBSITE_FILE, SetupError, embed_chunks, get_client, save_index
 
 READ_MODEL = "gemini-3.5-flash-lite"
 READ_WORKERS = 4
+SECONDS_BETWEEN_READS = 5  # the free tier allows 15 requests per minute, and the live chatbot needs some of them
 PAGES_FILE = INDEX_DIR / "pages.json"
+# Where users can open the files in data/
+SOURCE_URLS = {
+    "UG Prospectus 2026-27": "https://www.uetpeshawar.edu.pk/wp-content/uploads/2026/08/UG-Prospectus-2026-27-17-08-2026.pdf",
+}
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 
 READ_PROMPT = """Transcribe all text on this page exactly, as Markdown, in natural reading order \
 (finish one column before starting the next). Write tables as Markdown tables. \
 Do not summarize, translate, explain or add anything. If the page has no text, reply with EMPTY."""
+
+# Gemini refuses to copy some published texts word for word, but it does report the facts in them
+FACTS_PROMPT = """List every fact on this page in your own words, as Markdown bullet points: who it is for, conditions, \
+amounts, dates, documents, links and contacts. Copy numbers, names and links exactly. Add nothing of your own."""
+
+
+def one_page_pdf(page) -> bytes:
+    writer, buffer = PdfWriter(), io.BytesIO()
+    writer.add_page(page)
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def is_garbled(text: str) -> bool:
+    """True if a scanner's bad text recognition left many words like "UNIVTRSITY" or "Da:r.}d"."""
+    words = text.split()
+    odd = r"[A-Za-z][{}\\^~!;|$=*<>'\"][A-Za-z{]|[a-z][A-Z]{2}|[A-Za-z]\d[A-Za-z]|[;:]{2}|\\"
+    return sum(bool(re.search(odd, word)) and "http" not in word for word in words) > 0.05 * len(words)
+
+
+def load_website_pages() -> list[dict]:
+    """Like load_pages, for the documents crawl_website.py saved. "text" means Gemini does not have to read it."""
+    if not WEBSITE_FILE.exists():
+        print("No website data. Run crawl_website.py first to include it.", flush=True)
+        return []
+    pages = []
+    for document in json.loads(WEBSITE_FILE.read_text(encoding="utf-8")):
+        info = {"source": document["source"], "url": document["url"], "date": document["date"], "page": None}
+        if "text" in document:
+            pages.append({**info, "key": f"{document['source']} {document['url']}", "text": document["text"]})
+            continue
+        path = WEBSITE_DIR / "files" / document["file"]
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        if path.suffix != ".pdf":
+            pages.append({**info, "key": digest, "data": raw, "mime": IMAGE_TYPES[path.suffix], "fallback": ""})
+            continue
+        try:
+            pdf_pages = list(PdfReader(path).pages)
+            texts = [(page.extract_text() or "").strip() for page in pdf_pages]
+        except Exception as e:  # damaged file: pypdf raises many different errors
+            print(f"  WARNING: skipped {document['source']}: {e}", flush=True)
+            continue
+        # Course tables lose their columns in the PDF's own text. Long curricula describe each course in sentences.
+        is_table = "scheme" in document["source"].lower() and len(pdf_pages) <= 8
+        for number, (page, text) in enumerate(zip(pdf_pages, texts), start=1):
+            entry = {**info, "key": f"{digest}-{number}", "page": number}
+            if len(text) >= 200 and not is_table and not is_garbled(text):
+                pages.append({**entry, "text": text})
+            else:
+                pages.append({**entry, "data": one_page_pdf(page), "mime": "application/pdf", "fallback": text})
+    return pages
 
 
 def load_pages() -> list[dict]:
@@ -40,31 +97,39 @@ def load_pages() -> list[dict]:
         digest = hashlib.sha256(raw).hexdigest()[:16]
         if suffix == ".pdf":
             for number, page in enumerate(PdfReader(path).pages, start=1):
-                writer, buffer = PdfWriter(), io.BytesIO()
-                writer.add_page(page)
-                writer.write(buffer)
                 pages.append({
-                    "key": f"{digest}-{number}", "source": path.stem, "page": number,
-                    "data": buffer.getvalue(), "mime": "application/pdf",
+                    "key": f"{digest}-{number}", "source": path.stem, "url": SOURCE_URLS.get(path.stem), "page": number,
+                    "data": one_page_pdf(page), "mime": "application/pdf",
                     "fallback": page.extract_text() or "",
                 })
         else:
             pages.append({
-                "key": digest, "source": path.stem, "page": None,
+                "key": digest, "source": path.stem, "url": SOURCE_URLS.get(path.stem), "page": None,
                 "data": raw, "mime": IMAGE_TYPES[suffix], "fallback": "",
             })
     return pages
 
 
+_pace_lock = threading.Lock()
+
+
+def wait_for_turn() -> None:
+    with _pace_lock:
+        time.sleep(SECONDS_BETWEEN_READS)
+
+
 def read_page(page: dict) -> str | None:
     """Return the page as Markdown, or None if Gemini could not read it."""
+    prompt = READ_PROMPT
     for attempt in range(1, 6):
+        wait_for_turn()
         try:
             response = get_client().models.generate_content(
                 model=READ_MODEL,
-                contents=[types.Part.from_bytes(data=page["data"], mime_type=page["mime"]), READ_PROMPT],
+                contents=[types.Part.from_bytes(data=page["data"], mime_type=page["mime"]), prompt],
                 config=types.GenerateContentConfig(
-                    temperature=0, http_options=types.HttpOptions(timeout=90_000)
+                    temperature=0, http_options=types.HttpOptions(
+                        timeout=90_000, retry_options=types.HttpRetryOptions(attempts=1))
                 ),
             )
         except (errors.APIError, httpx2.TimeoutException) as e:
@@ -77,16 +142,17 @@ def read_page(page: dict) -> str | None:
             continue
         finished = response.candidates and response.candidates[0].finish_reason == types.FinishReason.STOP
         if finished and response.text:
-            text = response.text.strip()
+            text = re.sub(r"\b\d{5}-\d{7}-\d\b", "[ID card number removed]", response.text.strip())
             return "" if text == "EMPTY" else text
-        if attempt >= 2:
+        if prompt == FACTS_PROMPT:
             return None
+        prompt = FACTS_PROMPT
     return None
 
 
 def read_all(pages: list[dict]) -> dict[str, str]:
     cache = json.loads(PAGES_FILE.read_text(encoding="utf-8")) if PAGES_FILE.exists() else {}
-    todo = [p for p in pages if p["key"] not in cache]
+    todo = list({p["key"]: p for p in pages if "text" not in p and p["key"] not in cache}.values())
     print(f"{len(pages)} pages, {len(todo)} new to read", flush=True)
     INDEX_DIR.mkdir(parents=True, exist_ok=True)
     lock = threading.Lock()
@@ -117,7 +183,13 @@ def read_all(pages: list[dict]) -> dict[str, str]:
     for page in failed:
         note = "using the PDF's own text" if page["fallback"].strip() else "SKIPPED, no text available"
         print(f"  WARNING: could not read {page['source']} page {page['page'] or '-'}: {note}", flush=True)
-    return {p["key"]: cache.get(p["key"], p["fallback"]) for p in pages}
+    return {p["key"]: clean(p["text"] if "text" in p else cache.get(p["key"], p["fallback"])) for p in pages}
+
+
+def clean(text: str) -> str:
+    """Remove what the chatbot must not repeat: default passwords, and addresses of the university's old website."""
+    text = re.sub(r"(?i)(temporary|default|initial) password (is )?\S*\d\S*", r"\1 password [not shown]", text)
+    return re.sub(r"(https?://)?(www\.)?uetpeshawar\.edu\.pk/downloads\.php", "https://www.uetpeshawar.edu.pk/downloads/", text)
 
 
 def has_unclear_table(text: str) -> bool:
@@ -194,11 +266,17 @@ def table_header(full: str, begin: int) -> str:
 
 def make_chunks(pages: list[dict], texts: dict[str, str]) -> list[dict]:
     """Split each file as one text, so a section that continues on the next page stays together."""
-    splitter = RecursiveCharacterTextSplitter(chunk_size=2000, chunk_overlap=300, add_start_index=True)
     chunks = []
-    for source in dict.fromkeys(p["source"] for p in pages):
+    for source, url in dict.fromkeys((p["source"], p["url"]) for p in pages):
+        document = [p for p in pages if (p["source"], p["url"]) == (source, url)]
+        length = sum(len(texts[p["key"]]) for p in document)
+        # Long website documents get larger chunks: the free tier embeds only 1000 chunks per day
+        size, overlap = (6000, 300) if "date" in document[0] and length > 15_000 else (2000, 300)
+        if source.startswith("Faculty profiles"):
+            size = 3000
+        splitter = RecursiveCharacterTextSplitter(chunk_size=size, chunk_overlap=overlap, add_start_index=True)
         full, starts = "", []
-        for page in (p for p in pages if p["source"] == source):
+        for page in document:
             text = texts[page["key"]]
             starts.append((len(full), page["page"], has_unclear_table(text)))
             full += spell_out_wide_tables(text) + "\n\n"
@@ -209,7 +287,7 @@ def make_chunks(pages: list[dict], texts: dict[str, str]) -> list[dict]:
             covered = [s for i, s in enumerate(starts) if i >= first and s[0] < end]
             header = table_header(full, begin)
             chunks.append({
-                "text": header + doc.page_content, "source": source,
+                "text": header + doc.page_content, "source": source, "url": url, "date": document[0].get("date"),
                 # Where each page starts inside this text, so answers can name the exact page
                 "pages": [[max(0, s[0] - begin + len(header)) if i else 0, s[1]] for i, s in enumerate(covered)],
                 "unclear_table": any(s[2] for s in covered),
@@ -219,7 +297,7 @@ def make_chunks(pages: list[dict], texts: dict[str, str]) -> list[dict]:
 
 def main() -> None:
     get_client()  # fail early if the API key is missing
-    pages = load_pages()
+    pages = load_pages() + load_website_pages()
     if not pages:
         raise SetupError(f"No PDFs or images found in {DATA_DIR}")
     chunks = make_chunks(pages, read_all(pages))

@@ -3,44 +3,67 @@ import { PaperAirplaneIcon } from '@heroicons/react/24/solid';
 import Header from '../Header';
 import Answer from './Answer';
 import Welcome from './Welcome';
+import HistoryPanel from './HistoryPanel';
 import { askQuestion, errorMessage, Turn } from './api';
+import {
+    deleteAllChats,
+    deleteChat,
+    loadChats,
+    loadOpenChatId,
+    onChatsChangedInOtherTab,
+    saveChat,
+    SavedChat,
+    saveOpenChatId
+} from './history';
+
+const INTERRUPTED = 'The page was closed before the answer arrived.';
 
 const Chat: FC = () => {
-    const [turns, setTurns] = useState<Turn[]>([]);
+    const [chats, setChats] = useState<SavedChat[]>(loadChats);
+    const [openChatId, setOpenChatId] = useState(loadOpenChatId);
+    const [waiting, setWaiting] = useState<string[]>([]); // chats whose answer has not arrived yet
     const [input, setInput] = useState('');
-    const [loading, setLoading] = useState(false);
-    const chatId = useRef(0); // changes on "New chat", so a late answer is not added to it
+    const [showHistory, setShowHistory] = useState(false);
     const inputRef = useRef<HTMLInputElement>(null);
     const lastTurnRef = useRef<HTMLLIElement>(null);
+
+    const turns = chats.find((chat) => chat.id === openChatId)?.turns ?? [];
+    const loading = openChatId !== null && waiting.includes(openChatId);
+    const lastTurn = turns[turns.length - 1];
+
+    const openChat = (id: string | null) => {
+        setOpenChatId(id);
+        saveOpenChatId(id);
+    };
 
     const ask = async (text: string) => {
         const question = text.trim();
         if (!question || loading) return;
 
-        const id = chatId.current;
-        const earlier = turns.filter((turn) => !turn.error);
-        const finish = (result: Partial<Turn>) => {
-            if (id !== chatId.current) return;
-            setTurns([...earlier, { question, ...result }]);
-            setLoading(false);
-        };
-
-        setTurns([...earlier, { question }]);
+        const id = turns.length > 0 && openChatId ? openChatId : `${Date.now()}-${Math.random()}`;
+        const earlier = turns.filter((turn) => turn.answer);
+        setChats(saveChat(id, [...earlier, { question }]));
+        openChat(id);
         setInput('');
-        setLoading(true);
+        setWaiting((ids) => [...ids, id]);
+
+        let result: Partial<Turn>;
         try {
-            finish(await askQuestion(question, earlier));
+            result = await askQuestion(question, earlier);
         } catch (error) {
             console.error('Error sending message:', error);
-            finish({ error: errorMessage(error) });
+            result = { error: errorMessage(error) };
+        }
+        setWaiting((ids) => ids.filter((other) => other !== id));
+        // The visitor may have opened another chat meanwhile, or deleted this one
+        if (loadChats().some((chat) => chat.id === id)) {
+            setChats(saveChat(id, [...earlier, { question, ...result }]));
         }
     };
 
     const startNewChat = () => {
-        chatId.current += 1;
-        setTurns([]);
+        openChat(null);
         setInput('');
-        setLoading(false);
         inputRef.current?.focus();
     };
 
@@ -49,13 +72,31 @@ const Chat: FC = () => {
         ask(input);
     };
 
+    useEffect(() => onChatsChangedInOtherTab(() => setChats(loadChats())), []);
+
     useEffect(() => {
         lastTurnRef.current?.scrollIntoView({ block: 'start' });
-    }, [turns]);
+    }, [openChatId, turns.length, lastTurn?.answer, lastTurn?.error]);
 
     return (
         <div className="flex h-[100dvh] flex-col">
-            <Header onNewChat={turns.length > 0 ? startNewChat : undefined} />
+            <Header
+                onNewChat={turns.length > 0 ? startNewChat : undefined}
+                onOpenHistory={chats.length > 0 ? () => setShowHistory(true) : undefined}
+            />
+            {showHistory && (
+                <HistoryPanel
+                    chats={chats}
+                    openChatId={openChatId}
+                    onOpen={(id) => {
+                        openChat(id);
+                        setShowHistory(false);
+                    }}
+                    onDelete={(id) => setChats(deleteChat(id))}
+                    onDeleteAll={() => setChats(deleteAllChats())}
+                    onClose={() => setShowHistory(false)}
+                />
+            )}
 
             <main className="flex-1 overflow-y-auto">
                 <div className="mx-auto max-w-3xl px-4 sm:px-6">
@@ -63,38 +104,36 @@ const Chat: FC = () => {
                         <Welcome onAsk={ask} />
                     ) : (
                         <ol aria-live="polite" className="pb-10">
-                            {turns.map((turn, index) => (
-                                <li
-                                    key={index}
-                                    ref={index === turns.length - 1 ? lastTurnRef : undefined}
-                                    className="space-y-5 pt-6"
-                                >
-                                    <p
-                                        dir="auto"
-                                        className="ml-auto w-fit max-w-[85%] break-words rounded-2xl rounded-br-sm bg-sky px-4 py-2.5"
-                                    >
-                                        {turn.question}
-                                    </p>
-                                    {turn.answer && (
-                                        <Answer text={turn.answer} sources={turn.sources ?? []} />
-                                    )}
-                                    {turn.error && (
-                                        <div role="alert" className="rounded-lg bg-red-50 px-4 py-3 text-red-900">
-                                            <p>{turn.error}</p>
-                                            <button
-                                                type="button"
-                                                onClick={() => ask(turn.question)}
-                                                className="mt-1 py-1 font-bold underline"
-                                            >
-                                                Try again
-                                            </button>
-                                        </div>
-                                    )}
-                                    {!turn.answer && !turn.error && (
-                                        <p className="animate-pulse text-ink/70">Checking the prospectus…</p>
-                                    )}
-                                </li>
-                            ))}
+                            {turns.map(({ question, answer, sources, error }, index) => {
+                                const isLast = index === turns.length - 1;
+                                const problem = error ?? (!answer && !(isLast && loading) ? INTERRUPTED : null);
+                                return (
+                                    <li key={index} ref={isLast ? lastTurnRef : undefined} className="space-y-5 pt-6">
+                                        <p
+                                            dir="auto"
+                                            className="ml-auto w-fit max-w-[85%] break-words rounded-2xl rounded-br-sm bg-sky px-4 py-2.5"
+                                        >
+                                            {question}
+                                        </p>
+                                        {answer && <Answer text={answer} sources={sources ?? []} />}
+                                        {problem && (
+                                            <div role="alert" className="rounded-lg bg-red-50 px-4 py-3 text-red-900">
+                                                <p>{problem}</p>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => ask(question)}
+                                                    className="mt-1 py-1 font-bold underline"
+                                                >
+                                                    Try again
+                                                </button>
+                                            </div>
+                                        )}
+                                        {!answer && !problem && (
+                                            <p className="animate-pulse text-ink/70">Looking for the answer…</p>
+                                        )}
+                                    </li>
+                                );
+                            })}
                         </ol>
                     )}
                 </div>

@@ -15,6 +15,10 @@ const TOPICS = [
     {
         title: 'Student life',
         questions: ['What attendance do I need for final exams?', 'Hostel ke rules kya hain?']
+    },
+    {
+        title: 'Notices and contacts',
+        questions: ['Which scholarships were announced recently?', 'Admission office ka phone number kya hai?']
     }
 ];
 
@@ -24,10 +28,10 @@ const Welcome: FC<{ onAsk: (question: string) => void }> = ({ onAsk }) => (
             Ask about studying at UET Peshawar
         </h1>
         <p className="mt-3 max-w-xl text-ink/80">
-            Answers come from the official undergraduate prospectus, with the page number so you can check
+            Answers come from the official prospectus and the university website, with links so you can check
             them. Ask in English, Urdu or Roman Urdu.
         </p>
-        <div className="mt-10 grid gap-8 sm:grid-cols-3 sm:gap-6">
+        <div className="mt-10 grid gap-8 sm:grid-cols-2 sm:gap-6">
             {TOPICS.map(({ title, questions }) => (
                 <section key={title}>
                     <h2 className="border-b-2 border-copper pb-2 font-bold">{title}</h2>

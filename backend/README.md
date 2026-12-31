@@ -42,9 +42,15 @@ venv\Scripts\python -m uvicorn main:app --reload
 - /docs -> You will see the automatic interactive API documentation
 - /llm_on_cpu -> POST Method
 
+## Update the website data
+
+`venv\Scripts\python crawl_website.py` downloads the public pages, notices and documents of uetpeshawar.edu.pk.
+Then run `venv\Scripts\python create_embeddings.py`. The free Gemini tier embeds 1000 texts per day, and the live
+chatbot shares that limit. If it stops, run it again after the limit resets: finished work is saved.
+
 ## Check the answers
 
-`venv\Scripts\python evaluate.py` asks 32 questions with known answers. Update them when the prospectus changes.
+`venv\Scripts\python evaluate.py` asks questions with known answers. Update them when the prospectus changes.
 
 ## Put it live on Vercel
 

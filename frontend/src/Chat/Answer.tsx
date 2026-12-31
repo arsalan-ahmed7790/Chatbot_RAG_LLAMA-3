@@ -31,11 +31,27 @@ const Answer: FC<Props> = ({ text, sources }) => (
             </Markdown>
         </div>
         {sources.length > 0 && (
-            <p className="mt-3 border-l-2 border-copper pl-3 text-sm text-ink/70">
-                {sources
-                    .map(({ source, page }) => (page ? `${source}, PDF page ${page}` : source))
-                    .join('; ')}
-            </p>
+            <ul className="mt-3 border-l-2 border-copper pl-3 text-sm text-ink/70">
+                {sources.map(({ source, page, url }) => {
+                    const label = page ? `${source}, PDF page ${page}` : source;
+                    return (
+                        <li key={label} className="py-0.5">
+                            {url ? (
+                                <a
+                                    href={url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="underline underline-offset-2 hover:text-copper-dark"
+                                >
+                                    {label}
+                                </a>
+                            ) : (
+                                label
+                            )}
+                        </li>
+                    );
+                })}
+            </ul>
         )}
     </div>
 );
